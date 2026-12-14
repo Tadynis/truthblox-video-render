@@ -82,7 +82,12 @@ app.post("/render", async (req, res) => {
     try {
       if(typeof raw !== 'string') throw Error();
       const u = new URL(raw);
-      if (!['https://nkprxttudkkwutwoeckr.supabase.co','https://ynoqigfqlvtehffhsjwf.supabase.co'].includes(u.origin) || u.username || u.password || !u.pathname.startsWith('/storage/v1/object/public/')) throw Error();
+      if (u.username || u.password || u.hash) throw Error();
+      const legacy = ['https://nkprxttudkkwutwoeckr.supabase.co','https://ynoqigfqlvtehffhsjwf.supabase.co'].includes(u.origin) && u.pathname.startsWith('/storage/v1/object/public/');
+      const slot = raw === p.frame_1_url ? '1' : raw === p.frame_2_url ? '2' : '';
+      const prefix = '/storage/v1/object/sign/asl-images/'+p.content_id+'/frame_'+slot+'_';
+      const signed = slot && u.origin === 'https://ynoqigfqlvtehffhsjwf.supabase.co' && u.pathname.startsWith(prefix) && /^[0-9]+[.]png$/.test(u.pathname.slice(prefix.length)) && u.searchParams.has('token') && !!u.searchParams.get('token');
+      if (!legacy && !signed) throw Error();
     } catch { return res.status(400).json({ok:false}); }
   }
   if(activeJobs.size) return res.status(429).json({ok:false});
