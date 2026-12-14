@@ -9,7 +9,7 @@ const ffmpeg = require("fluent-ffmpeg");
 const app = express();
 
 app.use(cors());
-app.use(express.json({ limit: "50mb" }));
+app.use(express.json({ limit: "64kb" }));
 
 const PORT = process.env.PORT || 3000;
 
@@ -27,16 +27,14 @@ async function downloadFile(url, outputPath) {
   const response = await axios({
     method: "GET",
     url,
-    responseType: "stream",
+    maxRedirects: 0,
+    responseType: "arraybuffer",
+    maxContentLength: 16777216,
     timeout: 60000,
   });
 
-  await new Promise((resolve, reject) => {
-    const writer = fs.createWriteStream(outputPath);
-    response.data.pipe(writer);
-    writer.on("finish", resolve);
-    writer.on("error", reject);
-  });
+  if (!/^image\/(png|jpeg|webp)(;|$)/i.test(response.headers['content-type'] || '')) throw Error('Expected image');
+  await fs.writeFile(outputPath, response.data);
 }
 
 function parseFormat(format) {
@@ -74,7 +72,21 @@ app.get("/health", (req, res) => {
   res.json({ ok: true });
 });
 
+const activeJobs = new Set();
 app.post("/render", async (req, res) => {
+  const expected = process.env.ASL_RENDER_SECRET;
+  if (!expected || expected.length < 32 || req.get('X-ASL-Render') !== expected) return res.status(401).json({ok:false});
+  const p = req.body || {};
+  if (typeof p.content_id !== 'string' || !/^[a-zA-Z0-9_-]{1,180}$/.test(p.content_id) || p.format !== '720x1280' || Number(p.duration) !== 6 || !(Number(p.cta_duration)>=1 && Number(p.cta_duration)<=30)) return res.status(400).json({ok:false});
+  for(const raw of [p.frame_1_url,p.frame_2_url,p.cta_image_url]) {
+    try {
+      if(typeof raw !== 'string') throw Error();
+      const u = new URL(raw);
+      if (!['https://nkprxttudkkwutwoeckr.supabase.co','https://ynoqigfqlvtehffhsjwf.supabase.co'].includes(u.origin) || u.username || u.password || !u.pathname.startsWith('/storage/v1/object/public/')) throw Error();
+    } catch { return res.status(400).json({ok:false}); }
+  }
+  if(activeJobs.size) return res.status(429).json({ok:false});
+  activeJobs.add(p.content_id);
   const tempFiles = [];
 
   try {
@@ -153,7 +165,8 @@ app.post("/render", async (req, res) => {
         .inputOptions(["-f concat", "-safe 0"])
         .outputOptions([
           "-vf",
-          `scale=${width}:${height}:force_original_aspect_ratio=increase,crop=${width}:${height},format=yuv420p`,
+          `fps=30,scale=${width}:${height}:force_original_aspect_ratio=increase,crop=${width}:${height},format=yuv420p`,
+          `-t ${mainDuration + ctaDuration}`,
           "-r 30",
           "-c:v libx264",
           "-preset veryfast",
@@ -162,7 +175,7 @@ app.post("/render", async (req, res) => {
         .output(outputPath)
     );
 
-    const baseUrl = `${req.protocol}://${req.get("host")}`;
+    const baseUrl = 'https://truthblox-video-render.onrender.com';
 
     return res.json({
       ok: true,
@@ -173,13 +186,14 @@ app.post("/render", async (req, res) => {
       format: `${width}x${height}`,
     });
   } catch (error) {
-    console.error("Render error:", error);
+    console.error("Render failed", error.code);
 
     return res.status(500).json({
       ok: false,
-      error: error.message || "Unknown render error",
+      error: "Video render failed",
     });
   } finally {
+    activeJobs.delete(p.content_id);
     for (const file of tempFiles) {
       try {
         if (await fs.pathExists(file)) {
