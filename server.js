@@ -9,6 +9,59 @@ const ffmpeg = require("fluent-ffmpeg");
 const app = express();
 
 app.use(cors());
+// Private variant. No remote URLs, no writes under the public /videos directory.
+function privateAuth(req,res,next) {
+  const secret=process.env.ASL_RENDER_SECRET;
+  if (!secret || secret.length<32 || req.get('X-ASL-Render')!==secret)
+    return res.status(401).end();
+  if (activeJobs.size) return res.status(429).end();
+  next();
+}
+app.post('/asl/private-v1',privateAuth,express.json({limit:'18mb',inflate:false}),async(req,res)=>{
+  const p=req.body||{};
+  const id=/^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/;
+  if(!id.test(p.job_id)||!id.test(p.campaign_id)||p.publish!==false||
+     p.content_id!=='asl_'+p.campaign_id+'_'+p.job_id||p.cta_duration!==3||
+     !Array.isArray(p.images)||p.images.length!==3) return res.status(400).end();
+  if(activeJobs.size) return res.status(429).end();
+  activeJobs.add(p.content_id);
+  let dir;
+  try {
+    const io=require('fs').promises;
+    dir=await io.mkdtemp('/tmp/asl-private-');
+    for(let i=0;i<3;i++){
+      const s=p.images[i];
+      if(typeof s!=='string'||s.length>8388608)return res.status(400).end();
+      const b=Buffer.from(s,'base64');
+      if(b.length<32||b.toString('hex',0,8)!=='89504e470d0a1a0a'||
+         b.toString('ascii',12,16)!=='IHDR'||b.readUInt32BE(16)<320||
+         b.readUInt32BE(20)<480||b.readUInt32BE(16)>2048||b.readUInt32BE(20)>3072||
+         (i===2&&(b.readUInt32BE(16)!==720||b.readUInt32BE(20)!==1280)))
+         return res.status(400).end();
+      await io.writeFile(path.join(dir,i+'.png'),b,{mode:0o600});
+    }
+    const args=['-nostdin','-v','error','-xerror','-filter_complex_threads','1'];
+    for(let i=0;i<3;i++)args.push('-threads','1','-f','image2','-c:v','png','-i',i+'.png');
+    if(typeof p.music!=='string'||p.music.length!==576000)return res.status(400).end();
+    const beat=Buffer.from(p.music,'base64');
+    if(beat.length!==432000)return res.status(400).end();
+    await io.writeFile(path.join(dir,'beat.raw'),beat,{mode:0o600});
+    args.push('-f','s16le','-ar','24000','-ac','1','-i','beat.raw');
+    const filters=[0,1,2].map(i=>'['+i+':v]scale=720:1280:force_original_aspect_ratio=increase,crop=720:1280,setsar=1,format=yuv420p,loop=loop=89:size=1:start=0,setpts=N/(30*TB),fps=30,trim=end_frame=90[v'+i+']');
+    filters.push('[v0][v1][v2]concat=n=3:v=1:a=0[v]');
+    args.push('-filter_complex',filters.join(';'),'-map','[v]','-map','3:a','-c:a','aac','-b:a','96k','-t','9','-c:v','libx264','-preset','veryfast','-threads','2','-crf','17','-movflags','+faststart','preview.mp4');
+    const exec=require('util').promisify(require('child_process').execFile);
+    await exec('ffmpeg',args,{cwd:dir,timeout:100000,killSignal:'SIGKILL'});
+    const data=await io.readFile(path.join(dir,'preview.mp4'));
+    if(data.length<1000||data.length>52428800)throw Error('Size');
+    res.set('Cache-Control','private, no-store').type('video/mp4').send(data);
+  }catch(e){if(!res.headersSent)res.status(500).end();}
+  finally{
+    if(dir)await require('fs').promises.rm(dir,{recursive:true,force:true}).catch(()=>console.warn('Private cleanup failed'));
+    activeJobs.delete(p.content_id);
+  }
+});
+
 app.use(express.json({ limit: "64kb" }));
 
 const PORT = process.env.PORT || 3000;
